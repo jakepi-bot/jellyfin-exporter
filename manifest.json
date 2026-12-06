@@ -9,6 +9,14 @@
     "imageUrl": "",
     "versions": [
       {
+        "version": "0.8.1.0",
+        "changelog": "release: bump version to 0.8.1.0",
+        "targetAbi": "12.4.0.0",
+        "sourceUrl": "https://github.com/jakepi-bot/jellyfin-exporter/releases/download/v0.8.1.0/jellyfin-exporter_0.8.1.0.zip",
+        "checksum": "25a826ed27d590e696d71b7db5bb410d",
+        "timestamp": "2026-12-06T12:56:12Z"
+      },
+      {
         "version": "0.8.0.0",
         "changelog": "release: bump version to 0.8.0.0",
         "targetAbi": "12.4.0.0",
