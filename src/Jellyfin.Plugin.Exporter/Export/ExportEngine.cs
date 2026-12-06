@@ -164,6 +164,41 @@ public sealed class ExportEngine : IExportEngine
                 progress,
                 cancellationToken).ConfigureAwait(false);
 
+            if (result.Outcome == ExportJobStatus.Failed
+                && command.HardwareVideoDecode
+                && !cancellationToken.IsCancellationRequested)
+            {
+                // A source the GPU cannot actually decode (10-bit profile
+                // outside the device's support, interlaced, damaged stream)
+                // must not fail an export Jellyfin itself would finish in
+                // software. Retry the same job once without -hwaccel.
+                _logger.LogWarning(
+                    "Export {JobId} of '{Item}': hardware decoding failed ({Error}); retrying with software decoding",
+                    job.Id,
+                    item.Title,
+                    result.ErrorMessage);
+
+                DeleteFileIfPresent(tempPath);
+                var fallback = FfmpegCommandBuilder.Build(
+                    job,
+                    probe,
+                    item.SourcePath,
+                    tempPath,
+                    location.HwAccel,
+                    location.SvtAv1Available,
+                    _transcoding?.Current,
+                    hardwareDecode: false);
+
+                result = await EncodeAsync(
+                    location.EncoderPath,
+                    fallback,
+                    tempPath,
+                    finalPath,
+                    probe.DurationSeconds,
+                    progress,
+                    cancellationToken).ConfigureAwait(false);
+            }
+
             if (result.Outcome != ExportJobStatus.Completed)
             {
                 PruneCreatedDirectories(job.Id, createdDirectories, finalPath);

@@ -101,6 +101,35 @@ public sealed record HwAccelPlan(HwAccelKind Kind, string? DevicePath = null)
 public readonly record struct VideoEncoderChoice(string Encoder, bool Hardware, HwAccelKind Kind, string? DevicePath);
 
 /// <summary>
+/// How the source is decoded for one job. Jellyfin's hardware decoding is
+/// part of the transcode settings the exporter mirrors; when it is on and the
+/// source codec is on Jellyfin's list, decode happens on the same GPU family
+/// that encodes, so the 2160p remux no longer costs six CPU cores.
+/// </summary>
+/// <param name="Enabled">Whether FFmpeg gets <c>-hwaccel</c> for the input.</param>
+/// <param name="Kind">Acceleration family used for decoding.</param>
+/// <param name="DevicePath">Render device FFmpeg needs for the family, when any.</param>
+/// <param name="GpuFrames">
+/// Whether decoded frames stay on the GPU (<c>-hwaccel_output_format</c>), which
+/// replaces the software scaler with the family's own scale filter.
+/// </param>
+public readonly record struct HardwareDecodeChoice(bool Enabled, HwAccelKind Kind, string? DevicePath, bool GpuFrames)
+{
+    /// <summary>Gets the software-decode decision.</summary>
+    public static HardwareDecodeChoice Software { get; } = new(false, HwAccelKind.None, null, false);
+
+    /// <summary>Gets the value FFmpeg expects for <c>-hwaccel</c>.</summary>
+    public string FfmpegName => Kind switch
+    {
+        HwAccelKind.Cuda => "cuda",
+        HwAccelKind.Vaapi => "vaapi",
+        HwAccelKind.Qsv => "qsv",
+        HwAccelKind.VideoToolbox => "videotoolbox",
+        _ => "none"
+    };
+}
+
+/// <summary>
 /// One fully built FFmpeg invocation: the argv list, the muxer and the facts
 /// the engine reports back to the operator.
 /// </summary>
@@ -124,6 +153,9 @@ public sealed record FfmpegCommand
     /// <summary>Gets a value indicating whether the video encoder is a hardware one.</summary>
     public bool HardwareVideoEncoder { get; init; }
 
+    /// <summary>Gets a value indicating whether the source is hardware-decoded.</summary>
+    public bool HardwareVideoDecode { get; init; }
+
     /// <summary>Gets the output width in pixels.</summary>
     public int Width { get; init; }
 
@@ -134,12 +166,13 @@ public sealed record FfmpegCommand
     public string Describe() =>
         string.Format(
             CultureInfo.InvariantCulture,
-            "{0} {1}x{2} audio={3} ({4})",
+            "{0} {1}x{2} audio={3} ({4}{5})",
             VideoEncoder,
             Width,
             Height,
             AudioCodec,
-            HardwareVideoEncoder ? "hardware" : "software");
+            HardwareVideoEncoder ? "hardware" : "software",
+            HardwareVideoDecode ? " encode, hardware decode" : " encode, software decode");
 }
 
 /// <summary>
@@ -176,6 +209,11 @@ public static class FfmpegCommandBuilder
     /// Jellyfin's transcoding settings, honoured when the job's profile has
     /// <c>UseJellyfinTranscodingSettings</c> on; null keeps the plugin defaults.
     /// </param>
+    /// <param name="hardwareDecode">
+    /// False rebuilds the same command with software decoding. Used by the
+    /// engine to retry a job whose hardware decoder rejected the source,
+    /// instead of failing an export Jellyfin would have finished.
+    /// </param>
     /// <returns>The complete invocation.</returns>
     public static FfmpegCommand Build(
         ExportJob job,
@@ -184,7 +222,8 @@ public static class FfmpegCommandBuilder
         string outputPath,
         HwAccelPlan? hwAccel = null,
         bool svtAv1Available = true,
-        JellyfinTranscodingSettings? jellyfin = null)
+        JellyfinTranscodingSettings? jellyfin = null,
+        bool hardwareDecode = true)
     {
         ArgumentNullException.ThrowIfNull(job);
         ArgumentNullException.ThrowIfNull(probe);
@@ -195,11 +234,13 @@ public static class FfmpegCommandBuilder
         // profile with the toggle off keeps the plugin's own encoder settings.
         var settings = job.UseJellyfinTranscodingSettings ? jellyfin : null;
 
-        var accel = hwAccel ?? HwAccelPlan.Software;
+        var detected = hwAccel ?? HwAccelPlan.Software;
+        var accel = detected;
         if (settings is { EnableHardwareEncoding: false })
         {
-            // Jellyfin's transcoding settings say no hardware: every format
-            // encodes in software, whatever the detection plan found.
+            // Jellyfin's transcoding settings say no hardware encoding: every
+            // format encodes in software, whatever the detection plan found.
+            // Decoding is a separate switch and keeps the detected family.
             accel = HwAccelPlan.Software;
         }
 
@@ -210,6 +251,8 @@ public static class FfmpegCommandBuilder
             ? HardwareOptions(video.Kind, job.Format, settings)
             : SoftwareOptions(job.Format, svtAv1Available, settings);
 
+        var decode = ResolveHardwareDecode(settings, probe.VideoCodec, detected, job.Format, video, hardwareDecode);
+
         var arguments = new List<string>
         {
             "-hide_banner",
@@ -219,19 +262,34 @@ public static class FfmpegCommandBuilder
             "error"
         };
 
-        if (video.Hardware && video.Kind == HwAccelKind.Vaapi)
+        if (decode.Enabled)
         {
-            arguments.Add("-vaapi_device");
-            arguments.Add(string.IsNullOrWhiteSpace(video.DevicePath) ? DefaultVaapiDevice : video.DevicePath!);
+            arguments.Add("-hwaccel");
+            arguments.Add(decode.FfmpegName);
+            if (decode.GpuFrames)
+            {
+                // Frames stay on the device, so the scaler has to be the
+                // family's own (scale_qsv/scale_cuda/scale_vaapi).
+                arguments.Add("-hwaccel_output_format");
+                arguments.Add(decode.FfmpegName);
+            }
         }
 
-        if (video.Hardware && video.Kind == HwAccelKind.Qsv && !string.IsNullOrWhiteSpace(video.DevicePath))
+        // One device wins: the decoder's when it is the one running, otherwise
+        // the encoder's. -qsv_device comes from EncodingOptions.QsvDevice;
+        // without it FFmpeg picks its default adapter, which is not
+        // necessarily the one the operator configured.
+        var deviceKind = decode.Enabled ? decode.Kind : video.Hardware ? video.Kind : HwAccelKind.None;
+        var devicePath = decode.Enabled ? decode.DevicePath : video.DevicePath;
+        if (deviceKind == HwAccelKind.Vaapi)
         {
-            // The QSV device comes from EncodingOptions.QsvDevice; without it
-            // FFmpeg picks its default adapter, which is not necessarily the
-            // one the operator configured.
+            arguments.Add("-vaapi_device");
+            arguments.Add(string.IsNullOrWhiteSpace(devicePath) ? DefaultVaapiDevice : devicePath!);
+        }
+        else if (deviceKind == HwAccelKind.Qsv && !string.IsNullOrWhiteSpace(devicePath))
+        {
             arguments.Add("-qsv_device");
-            arguments.Add(video.DevicePath!);
+            arguments.Add(devicePath!);
         }
 
         arguments.Add("-i");
@@ -241,7 +299,7 @@ public static class FfmpegCommandBuilder
         arguments.Add("-map");
         arguments.Add("0:a?");
         arguments.Add("-vf");
-        arguments.Add(BuildScaleFilter(width, height, video));
+        arguments.Add(BuildScaleFilter(width, height, video, decode));
         arguments.Add("-c:v");
         arguments.Add(video.Encoder);
         arguments.AddRange(videoOptions);
@@ -271,6 +329,7 @@ public static class FfmpegCommandBuilder
             VideoEncoder = video.Encoder,
             AudioCodec = audioCodec,
             HardwareVideoEncoder = video.Hardware,
+            HardwareVideoDecode = decode.Enabled,
             Width = width,
             Height = height
         };
@@ -398,11 +457,73 @@ public static class FfmpegCommandBuilder
         _ => "800k"
     };
 
-    private static string BuildScaleFilter(int width, int height, VideoEncoderChoice video)
+    /// <summary>
+    /// Decides how the source is decoded, mirroring Jellyfin's hardware
+    /// decoding switch and its per-codec allow list. Decoding uses the same
+    /// family that was detected for this format, so a QSV server decodes with
+    /// QSV even when the profile itself encodes in software.
+    /// </summary>
+    /// <param name="settings">Jellyfin's settings, or null for the plugin defaults (software decode).</param>
+    /// <param name="videoCodec">Source codec from FFprobe.</param>
+    /// <param name="detected">Acceleration plan detection found for this server.</param>
+    /// <param name="format">Profile format being encoded.</param>
+    /// <param name="encoder">Resolved encoder for the format.</param>
+    /// <param name="hardwareDecode">False forces software decoding (fallback retry).</param>
+    /// <returns>The decode decision for this job.</returns>
+    public static HardwareDecodeChoice ResolveHardwareDecode(
+        JellyfinTranscodingSettings? settings,
+        string? videoCodec,
+        HwAccelPlan detected,
+        ExportFormat format,
+        VideoEncoderChoice encoder,
+        bool hardwareDecode = true)
     {
+        ArgumentNullException.ThrowIfNull(detected);
+
+        if (!hardwareDecode || settings is null || !settings.CanHardwareDecode(videoCodec))
+        {
+            // No Jellyfin settings means no instruction to decode on hardware:
+            // the plugin never guesses.
+            return HardwareDecodeChoice.Software;
+        }
+
+        var plan = detected.ForFormat(format);
+        if (plan.Kind == HwAccelKind.None)
+        {
+            return HardwareDecodeChoice.Software;
+        }
+
+        var device = plan.Kind == HwAccelKind.Vaapi
+            ? string.IsNullOrWhiteSpace(plan.DevicePath) ? DefaultVaapiDevice : plan.DevicePath
+            : plan.DevicePath;
+
+        // Keep frames on the GPU only when the encoder lives there too, and
+        // only for families that have their own scale filter.
+        var gpuFrames = encoder.Hardware
+            && encoder.Kind == plan.Kind
+            && plan.Kind != HwAccelKind.VideoToolbox;
+
+        return new HardwareDecodeChoice(true, plan.Kind, device, gpuFrames);
+    }
+
+    private static string BuildScaleFilter(int width, int height, VideoEncoderChoice video, HardwareDecodeChoice decode)
+    {
+        if (decode.GpuFrames)
+        {
+            return decode.Kind switch
+            {
+                HwAccelKind.Qsv => string.Format(CultureInfo.InvariantCulture, "scale_qsv=w={0}:h={1}", width, height),
+                HwAccelKind.Cuda => string.Format(CultureInfo.InvariantCulture, "scale_cuda=w={0}:h={1}", width, height),
+                HwAccelKind.Vaapi => string.Format(CultureInfo.InvariantCulture, "scale_vaapi=w={0}:h={1}", width, height),
+                _ => string.Format(CultureInfo.InvariantCulture, "scale={0}:{1}", width, height)
+            };
+        }
+
         var scale = string.Format(CultureInfo.InvariantCulture, "scale={0}:{1}", width, height);
         if (video.Hardware && video.Kind == HwAccelKind.Vaapi)
         {
+            // Software-decoded frames (or frames downloaded from the decoder)
+            // still have to be uploaded before a *_vaapi encoder can read them.
             return string.Format(CultureInfo.InvariantCulture, "format=nv12,hwupload,scale_vaapi=w={0}:h={1}", width, height);
         }
 

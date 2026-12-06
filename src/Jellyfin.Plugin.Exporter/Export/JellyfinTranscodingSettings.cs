@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using Jellyfin.Plugin.Exporter.Models;
 
 namespace Jellyfin.Plugin.Exporter.Export;
@@ -15,6 +16,12 @@ namespace Jellyfin.Plugin.Exporter.Export;
 /// <param name="H264Crf">CRF for software H.264.</param>
 /// <param name="H265Crf">CRF for software H.265.</param>
 /// <param name="EncodingThreadCount">Thread count for software encoding; values &lt;= 0 mean "let FFmpeg decide".</param>
+/// <param name="HardwareDecodingCodecs">
+/// Source codecs Jellyfin allows hardware decoding for
+/// (<c>EncodingOptions.HardwareDecodingCodecs</c>). Jellyfin 12.x has no separate
+/// hardware-decoding switch: an empty list means "decode everything in software".
+/// Null means the settings could not be read, which is also treated as software.
+/// </param>
 public sealed record JellyfinTranscodingSettings(
     bool EnableHardwareEncoding = true,
     bool AllowHevcEncoding = true,
@@ -22,7 +29,8 @@ public sealed record JellyfinTranscodingSettings(
     string EncoderPreset = "auto",
     int H264Crf = 23,
     int H265Crf = 28,
-    int EncodingThreadCount = -1)
+    int EncodingThreadCount = -1,
+    IReadOnlyList<string>? HardwareDecodingCodecs = null)
 {
     /// <summary>
     /// Gets the settings to use when Jellyfin's encoding options cannot be
@@ -38,6 +46,32 @@ public sealed record JellyfinTranscodingSettings(
     public bool HonoursPreset =>
         !string.IsNullOrWhiteSpace(EncoderPreset) &&
         !string.Equals(EncoderPreset.Trim(), "auto", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// Whether Jellyfin would hardware-decode this source codec: the codec is
+    /// on its hardware-decoding list. The exporter decodes with the same
+    /// acceleration family it encodes with, so the answer is only consulted
+    /// when a hardware family is available.
+    /// </summary>
+    /// <param name="videoCodec">FFprobe <c>codec_name</c> of the source video.</param>
+    /// <returns>False when Jellyfin's switch is off or the codec is not on its list.</returns>
+    public bool CanHardwareDecode(string? videoCodec)
+    {
+        if (string.IsNullOrWhiteSpace(videoCodec) || HardwareDecodingCodecs is null)
+        {
+            return false;
+        }
+
+        foreach (var codec in HardwareDecodingCodecs)
+        {
+            if (string.Equals(codec?.Trim(), videoCodec.Trim(), StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
 
     /// <summary>
     /// Whether Jellyfin's settings allow exporting with the given format.

@@ -681,11 +681,13 @@
                                 <span>Use Jellyfin's transcoding settings</span>
                             </label>
                             <div class="fieldDescription checkboxFieldDescription">
-                                When on, exports honour Dashboard &gt; Playback: hardware encoding on/off,
-                                the allowed HEVC/AV1 codecs, the encoder preset, the H.264/H.265 CRF and the
-                                encoding thread count. AV1 has no Jellyfin CRF setting, so AV1 keeps this
-                                plugin's SVT-AV1 defaults. Turn it off to use this plugin's own encoder
-                                settings instead.
+                                When on, exports honour Dashboard &gt; Playback: hardware encoding and
+                                decoding on/off, the hardware-decoding codec list, the allowed HEVC/AV1
+                                codecs, the encoder preset, the H.264/H.265 CRF and the encoding thread
+                                count. Hardware decoding uses the same device Jellyfin transcodes on, so a
+                                4K source is decoded on the GPU instead of six CPU cores. AV1 has no
+                                Jellyfin CRF setting, so AV1 keeps this plugin's SVT-AV1 defaults. Turn it
+                                off to use this plugin's own encoder settings instead.
                             </div>
                         </div>
 
