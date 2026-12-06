@@ -34,8 +34,30 @@ public class FfmpegCommandBuilderTests
         HwAccelPlan? plan = null,
         bool svtAv1 = true,
         MediaProbeInfo? probe = null,
-        JellyfinTranscodingSettings? jellyfin = null) =>
-        FfmpegCommandBuilder.Build(job, probe ?? Probe, "/media/source.mkv", "/exports/temp.partial", plan, svtAv1, jellyfin);
+        JellyfinTranscodingSettings? jellyfin = null,
+        bool hardwareDecode = true) =>
+        FfmpegCommandBuilder.Build(job, probe ?? Probe, "/media/source.mkv", "/exports/temp.partial", plan, svtAv1, jellyfin, hardwareDecode);
+
+    /// <summary>A 4K HEVC remux source, the case that costs six CPU cores when decoded in software.</summary>
+    private static MediaProbeInfo Probe4K(string? codec = "hevc") => new()
+    {
+        Width = 3840,
+        Height = 2160,
+        DurationSeconds = 6000,
+        HasAudio = true,
+        AudioChannels = 6,
+        AudioCodec = "dts",
+        VideoCodec = codec
+    };
+
+    private static HwAccelPlan QsvPlan() => new(HwAccelKind.Qsv, "/dev/dri/renderD129");
+
+    /// <summary>Jellyfin's settings with hardware decoding on for the codecs this server has.</summary>
+    private static JellyfinTranscodingSettings JellyfinDecoding(bool hardwareEncoding = true) =>
+        new(
+            EnableHardwareEncoding: hardwareEncoding,
+            HardwareDecodingCodecs: new[] { "h264", "vc1", "hevc", "mpeg2video", "vp8", "vp9", "av1" });
+
 
     /// <summary>Plan where H.264/H.265 run on renderD128 and AV1 only on renderD129 (UHD 630 has no AV1 encode).</summary>
     private static HwAccelPlan SplitAv1Plan() => new(HwAccelKind.Vaapi, "/dev/dri/renderD128")
@@ -220,7 +242,19 @@ public class FfmpegCommandBuilderTests
     {
         var command = Build(Job(ExportFormat.H265, ExportResolution.Resolution720p, ExportAudioChannels.Stereo));
 
-        Assert.Equal("libx265 1280x720 audio=aac (software)", command.Describe());
+        Assert.Equal("libx265 1280x720 audio=aac (software encode, software decode)", command.Describe());
+    }
+
+    [Fact]
+    public void Describe_SaysWhenTheSourceIsHardwareDecoded()
+    {
+        var command = Build(
+            Job(ExportFormat.AV1, ExportResolution.Resolution480p),
+            QsvPlan(),
+            probe: Probe4K(),
+            jellyfin: JellyfinDecoding());
+
+        Assert.Equal("av1_qsv 852x480 audio=copy (hardware encode, hardware decode)", command.Describe());
     }
 
     // ---- Per-format decisions from the exact-encoder verification ----
@@ -396,4 +430,144 @@ public class FfmpegCommandBuilderTests
         Assert.Contains("-crf 20", Arguments(command));
         Assert.DoesNotContain("-threads", Arguments(command));
     }
+
+    [Fact]
+    public void Build_JellyfinHardwareDecoding_DecodesTheSourceOnTheSameDevice()
+    {
+        var command = Build(
+            Job(ExportFormat.AV1, ExportResolution.Resolution480p),
+            QsvPlan(),
+            probe: Probe4K(),
+            jellyfin: JellyfinDecoding());
+
+        var arguments = Arguments(command);
+
+        Assert.True(command.HardwareVideoDecode);
+        Assert.Contains("-hwaccel qsv -hwaccel_output_format qsv -qsv_device /dev/dri/renderD129 -i", arguments);
+        Assert.Contains("-vf scale_qsv=w=852:h=480", arguments);
+        Assert.DoesNotContain("-vf scale=852:480", arguments);
+        Assert.Contains("-c:v av1_qsv", arguments);
+    }
+
+    [Fact]
+    public void Build_JellyfinAllowsNoHardwareDecodingCodecs_KeepsTheSoftwareDecode()
+    {
+        var command = Build(
+            Job(ExportFormat.AV1, ExportResolution.Resolution480p),
+            QsvPlan(),
+            probe: Probe4K(),
+            jellyfin: new JellyfinTranscodingSettings(HardwareDecodingCodecs: Array.Empty<string>()));
+
+        Assert.False(command.HardwareVideoDecode);
+        Assert.DoesNotContain("-hwaccel", Arguments(command));
+        Assert.Contains("-vf scale=852:480", Arguments(command));
+    }
+
+    [Fact]
+    public void Build_SourceCodecNotOnJellyfinsList_DecodesInSoftware()
+    {
+        var command = Build(
+            Job(ExportFormat.AV1, ExportResolution.Resolution480p),
+            QsvPlan(),
+            probe: Probe4K("hevc"),
+            jellyfin: new JellyfinTranscodingSettings(HardwareDecodingCodecs: new[] { "h264", "vp9" }));
+
+        Assert.False(command.HardwareVideoDecode);
+        Assert.DoesNotContain("-hwaccel", Arguments(command));
+    }
+
+    [Fact]
+    public void Build_SoftwareEncoderWithHardwareDecode_DownloadsTheFrames()
+    {
+        // Jellyfin allows hardware decoding while forbidding hardware
+        // encoding: 4K decode still belongs on the GPU, frames come back to
+        // system memory for the software encoder.
+        var command = Build(
+            Job(ExportFormat.H264, ExportResolution.Resolution480p),
+            QsvPlan(),
+            probe: Probe4K(),
+            jellyfin: JellyfinDecoding(hardwareEncoding: false));
+
+        var arguments = Arguments(command);
+
+        Assert.True(command.HardwareVideoDecode);
+        Assert.False(command.HardwareVideoEncoder);
+        Assert.Contains("-hwaccel qsv -qsv_device /dev/dri/renderD129 -i", arguments);
+        Assert.DoesNotContain("-hwaccel_output_format", arguments);
+        Assert.Contains("-vf scale=852:480", arguments);
+        Assert.Contains("-c:v libx264", arguments);
+    }
+
+    [Fact]
+    public void Build_CudaServer_ScalesOnTheGpu()
+    {
+        var command = Build(
+            Job(ExportFormat.H265, ExportResolution.Resolution480p),
+            new HwAccelPlan(HwAccelKind.Cuda),
+            probe: Probe4K(),
+            jellyfin: JellyfinDecoding());
+
+        var arguments = Arguments(command);
+
+        Assert.Contains("-hwaccel cuda -hwaccel_output_format cuda -i", arguments);
+        Assert.Contains("-vf scale_cuda=w=852:h=480", arguments);
+        Assert.Contains("-c:v hevc_nvenc", arguments);
+    }
+
+    [Fact]
+    public void Build_VaapiServer_ScalesOnTheDevice()
+    {
+        var command = Build(
+            Job(ExportFormat.H265, ExportResolution.Resolution480p),
+            new HwAccelPlan(HwAccelKind.Vaapi, "/dev/dri/renderD128"),
+            probe: Probe4K(),
+            jellyfin: JellyfinDecoding());
+
+        var arguments = Arguments(command);
+
+        Assert.Contains("-hwaccel vaapi -hwaccel_output_format vaapi -vaapi_device /dev/dri/renderD128 -i", arguments);
+        Assert.Contains("-vf scale_vaapi=w=852:h=480", arguments);
+        Assert.Contains("-c:v hevc_vaapi", arguments);
+    }
+
+    [Fact]
+    public void Build_UnknownSourceCodec_DecodesInSoftware()
+    {
+        var command = Build(
+            Job(ExportFormat.AV1, ExportResolution.Resolution480p),
+            QsvPlan(),
+            probe: Probe4K(null),
+            jellyfin: new JellyfinTranscodingSettings());
+
+        Assert.False(command.HardwareVideoDecode);
+        Assert.DoesNotContain("-hwaccel", Arguments(command));
+    }
+
+    [Fact]
+    public void Build_FallbackRetry_RebuildsTheSameJobWithoutHardwareDecode()
+    {
+        var job = Job(ExportFormat.AV1, ExportResolution.Resolution480p);
+
+        var first = Build(job, QsvPlan(), probe: Probe4K(), jellyfin: JellyfinDecoding());
+        var retry = Build(job, QsvPlan(), probe: Probe4K(), jellyfin: JellyfinDecoding(), hardwareDecode: false);
+
+        Assert.True(first.HardwareVideoDecode);
+        Assert.False(retry.HardwareVideoDecode);
+        Assert.Equal(first.VideoEncoder, retry.VideoEncoder);
+        Assert.Equal(first.Width, retry.Width);
+        Assert.DoesNotContain("-hwaccel", Arguments(retry));
+    }
+
+    [Fact]
+    public void Build_ProfileWithoutJellyfinSettings_DecodesInSoftware()
+    {
+        // The toggle is off: the plugin never guesses at hardware decoding.
+        var job = Job(ExportFormat.AV1, ExportResolution.Resolution480p);
+        job.UseJellyfinTranscodingSettings = false;
+
+        var command = Build(job, QsvPlan(), probe: Probe4K(), jellyfin: new JellyfinTranscodingSettings());
+
+        Assert.False(command.HardwareVideoDecode);
+    }
+
 }

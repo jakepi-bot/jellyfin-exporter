@@ -48,7 +48,12 @@ public sealed class JellyfinTranscodingSettingsSource : ITranscodingSettingsSour
                     options.EncoderPreset.ToString(),
                     options.H264Crf,
                     options.H265Crf,
-                    options.EncodingThreadCount);
+                    options.EncodingThreadCount,
+                    // Jellyfin 12.x expresses hardware decoding through this
+                    // list only; an empty list means "software decode everything".
+                    options.HardwareDecodingCodecs is { } codecs
+                        ? Array.AsReadOnly(codecs)
+                        : null);
             }
             catch (Exception)
             {
