@@ -297,7 +297,9 @@ public static class FfmpegCommandBuilder
         arguments.Add("-map");
         arguments.Add("0:v:0");
         arguments.Add("-map");
-        arguments.Add("0:a?");
+        arguments.Add(probe.AudioStreamIndex is { } audioIndex
+            ? string.Format(CultureInfo.InvariantCulture, "0:{0}?", audioIndex)
+            : "0:a:0?");
         arguments.Add("-vf");
         arguments.Add(BuildScaleFilter(width, height, video, decode));
         arguments.Add("-c:v");
