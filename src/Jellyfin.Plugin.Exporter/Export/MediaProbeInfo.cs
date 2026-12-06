@@ -33,6 +33,14 @@ public sealed record MediaProbeInfo
     public string? AudioCodec { get; init; }
 
     /// <summary>
+    /// Gets the FFmpeg stream index of the audio track to export: Jellyfin's
+    /// default track when the file marks one, otherwise the first. Null when
+    /// the probe predates this field, in which case the first audio stream is
+    /// mapped by position.
+    /// </summary>
+    public int? AudioStreamIndex { get; init; }
+
+    /// <summary>
     /// Parses the JSON emitted by <c>ffprobe -v error -print_format json
     /// -show_format -show_streams</c>.
     /// </summary>
@@ -57,6 +65,8 @@ public sealed record MediaProbeInfo
         var hasAudio = false;
         var audioChannels = 0;
         string? audioCodec = null;
+        int? audioStreamIndex = null;
+        var audioIsDefault = false;
 
         if (root.TryGetProperty("streams", out var streams) && streams.ValueKind == JsonValueKind.Array)
         {
@@ -74,11 +84,24 @@ public sealed record MediaProbeInfo
                         duration = streamDuration;
                     }
                 }
-                else if (string.Equals(codecType, "audio", StringComparison.Ordinal) && !hasAudio)
+                else if (string.Equals(codecType, "audio", StringComparison.Ordinal))
                 {
-                    hasAudio = true;
-                    audioChannels = GetInt(stream, "channels");
-                    audioCodec = GetString(stream, "codec_name");
+                    // One audio track is exported, not the whole track list: a
+                    // 4K remux carries 5-8 of them, and mapping all of them
+                    // decodes every track on the CPU. Jellyfin's choice wins
+                    // (the default-disposition track), otherwise the first.
+                    var isDefault = HasDefaultDisposition(stream);
+                    if (!hasAudio || (isDefault && !audioIsDefault))
+                    {
+                        hasAudio = true;
+                        audioChannels = GetInt(stream, "channels");
+                        audioCodec = GetString(stream, "codec_name");
+                        audioStreamIndex = stream.TryGetProperty("index", out var indexElement) && indexElement.TryGetInt32(out var index)
+                            ? index
+                            : null;
+                        audioIsDefault = isDefault;
+                    }
+
                     if (duration <= 0 && TryGetDouble(stream, "duration", out var streamDuration))
                     {
                         duration = streamDuration;
@@ -105,9 +128,18 @@ public sealed record MediaProbeInfo
             DurationSeconds = duration > 0 ? duration : 0,
             HasAudio = hasAudio,
             AudioChannels = audioChannels,
-            AudioCodec = audioCodec
+            AudioCodec = audioCodec,
+            AudioStreamIndex = audioStreamIndex
         };
     }
+
+    private static bool HasDefaultDisposition(JsonElement stream) =>
+        stream.TryGetProperty("disposition", out var disposition)
+        && disposition.ValueKind == JsonValueKind.Object
+        && disposition.TryGetProperty("default", out var isDefault)
+        && isDefault.ValueKind == JsonValueKind.Number
+        && isDefault.TryGetInt32(out var value)
+        && value == 1;
 
     private static bool IsAttachedPicture(JsonElement stream)
     {

@@ -89,7 +89,7 @@ public class FfmpegCommandBuilderTests
         var arguments = Arguments(Build(Job()));
 
         Assert.Contains("-map 0:v:0", arguments);
-        Assert.Contains("-map 0:a?", arguments);
+        Assert.Contains("-map 0:a:0?", arguments);
         Assert.Contains("-progress pipe:1", arguments);
         Assert.Contains("-f matroska", arguments);
         Assert.EndsWith("/exports/temp.partial", arguments);
@@ -568,6 +568,19 @@ public class FfmpegCommandBuilderTests
         var command = Build(job, QsvPlan(), probe: Probe4K(), jellyfin: new JellyfinTranscodingSettings());
 
         Assert.False(command.HardwareVideoDecode);
+    }
+
+
+    [Fact]
+    public void Build_MapsTheProbedAudioTrackInsteadOfEveryAudioStream()
+    {
+        var probe = Probe4K() with { AudioStreamIndex = 3 };
+        var command = Build(Job(ExportFormat.AV1, ExportResolution.Resolution480p), QsvPlan(), probe: probe, jellyfin: JellyfinDecoding());
+
+        var arguments = Arguments(command);
+
+        Assert.Contains("-map 0:3?", arguments);
+        Assert.DoesNotContain("-map 0:a?", arguments);
     }
 
 }
