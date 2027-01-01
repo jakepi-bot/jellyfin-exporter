@@ -5,3 +5,4 @@ artifacts/
 .idea/
 *.user
 *.suo
+node_modules/

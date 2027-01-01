@@ -478,7 +478,7 @@ jobs_json | python3 -c 'import json,sys;p=json.load(sys.stdin);print("seeded his
 
 if [ "${RUN_UI:-1}" = "1" ]; then
   say "browser-level checks (status page, live progress bar, activity page)"
-  NODE_PATH="${NODE_PATH:-$HOME/career-ops/node_modules}" \
+  NODE_PATH="${NODE_PATH:-$ROOT/node_modules}" \
   API="${API}" JF_USER="qaadmin" JF_PASS="${ADMIN_PASSWORD}" EXPECT_LIMIT="25" SHOTS="${WORK}" \
     node "${ROOT}/scripts/verify-status-ui.js" ||
     fail "the browser-level status page checks failed"

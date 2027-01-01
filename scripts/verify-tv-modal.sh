@@ -281,7 +281,7 @@ if [ -z "$CHROME_BIN" ] || [ ! -x "$CHROME_BIN" ]; then
   exit 1
 fi
 
-export NODE_PATH="${NODE_PATH:-$HOME/career-ops/node_modules}"
+export NODE_PATH="${NODE_PATH:-$ROOT/node_modules}"
 export CHROME="$CHROME_BIN"
 export API JF_USER="$USER_NAME" JF_PASS="$PASSWORD"
 export SHOTS="${SHOTS:-$WORK/shots}"

@@ -405,7 +405,7 @@ printf '%s\n' "$LOG_LINE"
 
 if [ "${RUN_UI:-1}" = "1" ]; then
   say "browser: the settings page shows the validator message after a rejected save"
-  NODE_PATH="${NODE_PATH:-$HOME/career-ops/node_modules}" \
+  NODE_PATH="${NODE_PATH:-$ROOT/node_modules}" \
   API="${API}" JF_USER="qaadmin" JF_PASS="${ADMIN_PASSWORD}" SHOTS="${WORK}" \
   UNWRITABLE="${UNWRITABLE}" BEFORE_PROFILES="3" \
     node "${ROOT}/scripts/verify-config-error-ui.js" ||
